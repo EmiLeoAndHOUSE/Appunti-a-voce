@@ -73,6 +73,7 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
   int _sessionWordCount = 0;
 
   String _pendingPhrase = "";
+  final List<String> _finalizedPhrases = [];
 
   late AnimationController _pulseController;
 
@@ -118,11 +119,6 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
       setState(() => _isSpeechListening = true);
     } else if (status == 'notListening' || status == 'done') {
       setState(() => _isSpeechListening = false);
-      // Salva subito eventuali parole parziali pronunciate prima della pausa
-      if (_pendingPhrase.isNotEmpty) {
-        _appendPhraseToDisk(_pendingPhrase);
-        _pendingPhrase = "";
-      }
       if (_isSessionActive) {
         Future.delayed(const Duration(milliseconds: 250), _startListeningLoop);
       }
@@ -202,7 +198,6 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
       return;
     }
 
-    // Richiede permesso Bluetooth su Android 12+ se necessario
     if (await Permission.bluetoothConnect.isDenied) {
       await Permission.bluetoothConnect.request();
     }
@@ -220,8 +215,9 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
     }
 
     _pendingPhrase = "";
+    _finalizedPhrases.clear();
 
-    // 1. Configura audio (attiva Bluetooth SCO solo se auricolari connessi)
+    // 1. Configura audio (Bluetooth SCO solo se auricolari connessi)
     await _startBluetoothAudio();
 
     // 2. Crea il file .txt con Data e Ora nel titolo
@@ -261,18 +257,37 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
     _sessionTimer = null;
     _isSessionActive = false;
 
-    // FONDAMENTALE: Se ci sono parole parziali nel buffer, salvale ORA su disco prima di chiudere!
+    // Se c'erano parole parziali in attesa, aggiungile alle frasi completate
     if (_pendingPhrase.isNotEmpty) {
-      await _appendPhraseToDisk(_pendingPhrase);
+      if (_finalizedPhrases.isEmpty || _finalizedPhrases.last != _pendingPhrase) {
+        _finalizedPhrases.add(_pendingPhrase);
+      }
       _pendingPhrase = "";
     }
 
     await _speech.stop();
     await _stopBluetoothAudio();
 
+    // Scrive l'intero testo definitivo una sola volta (Zero duplicati, Zero delay)
     if (_activeFile != null && await _activeFile!.exists()) {
+      final cleanPhrases = <String>[];
+      for (final p in _finalizedPhrases) {
+        final t = p.trim();
+        if (t.isNotEmpty && (cleanPhrases.isEmpty || cleanPhrases.last != t)) {
+          cleanPhrases.add(t);
+        }
+      }
+
+      if (cleanPhrases.isNotEmpty) {
+        final fullText = cleanPhrases.join('. ');
+        final now = DateTime.now();
+        final timeStr = "[${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}:${now.second.toString().padLeft(2, '0')}]";
+        await _activeFile!.writeAsString("$timeStr $fullText\n\n", mode: FileMode.append, flush: true);
+        _sessionWordCount = fullText.split(RegExp(r'\s+')).length;
+      }
+
       await _activeFile!.writeAsString(
-        "\n--- FINE NOTA ---\n",
+        "--- FINE NOTA ---\n",
         mode: FileMode.append,
         flush: true,
       );
@@ -307,30 +322,15 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
           _pendingPhrase = words;
         }
 
-        // Se la frase è finalizzata dal motore, scrivila su disco
-        if (result.finalResult && _pendingPhrase.isNotEmpty) {
-          _appendPhraseToDisk(_pendingPhrase);
+        // Se la frase è finalizzata dal motore vocale, memorizzala
+        if (result.finalResult && words.isNotEmpty) {
+          if (_finalizedPhrases.isEmpty || _finalizedPhrases.last != words) {
+            _finalizedPhrases.add(words);
+          }
           _pendingPhrase = "";
         }
       },
     );
-  }
-
-  Future<void> _appendPhraseToDisk(String phrase) async {
-    if (_activeFile == null || phrase.trim().isEmpty) return;
-
-    final now = DateTime.now();
-    final timeStr = "[${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}:${now.second.toString().padLeft(2, '0')}]";
-    final line = "$timeStr $phrase\n\n";
-
-    await _activeFile!.writeAsString(line, mode: FileMode.append, flush: true);
-    final words = phrase.split(RegExp(r'\s+')).length;
-
-    if (mounted) {
-      setState(() {
-        _sessionWordCount += words;
-      });
-    }
   }
 
   String _formatDuration(int seconds) {
