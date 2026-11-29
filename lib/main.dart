@@ -65,6 +65,7 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
 
   bool _isServiceEnabled = false;
   bool _isSessionActive = false;
+  bool _isStopping = false;
   bool _isSpeechListening = false;
 
   File? _activeFile;
@@ -105,12 +106,30 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
     _isServiceEnabled = await _speech.initialize(
       onStatus: _onSpeechStatus,
       onError: (err) {
-        if (_isSessionActive) {
+        _commitPendingPhrase();
+        if (_isSessionActive && !_isStopping) {
           Future.delayed(const Duration(milliseconds: 600), _startListeningLoop);
         }
       },
     );
     if (mounted) setState(() {});
+  }
+
+  void _commitPendingPhrase() {
+    final text = _pendingPhrase.trim();
+    if (text.isNotEmpty) {
+      if (_finalizedPhrases.isEmpty || _finalizedPhrases.last != text) {
+        // Se la nuova frase include ed estende la precedente, sostituiscila con la versione più completa
+        if (_finalizedPhrases.isNotEmpty && text.startsWith(_finalizedPhrases.last)) {
+          _finalizedPhrases[_finalizedPhrases.length - 1] = text;
+        } else if (_finalizedPhrases.isNotEmpty && _finalizedPhrases.last.startsWith(text)) {
+          // La frase già presente è più completa del frammento parziale
+        } else {
+          _finalizedPhrases.add(text);
+        }
+      }
+      _pendingPhrase = "";
+    }
   }
 
   void _onSpeechStatus(String status) {
@@ -119,10 +138,23 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
       setState(() => _isSpeechListening = true);
     } else if (status == 'notListening' || status == 'done') {
       setState(() => _isSpeechListening = false);
-      if (_isSessionActive) {
+      // Salva sempre ogni parola in attesa prima che il ciclo si chiuda o riparta
+      _commitPendingPhrase();
+      if (_isSessionActive && !_isStopping) {
         Future.delayed(const Duration(milliseconds: 250), _startListeningLoop);
       }
     }
+  }
+
+  int get _currentWordCount {
+    int count = 0;
+    for (final p in _finalizedPhrases) {
+      count += p.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty).length;
+    }
+    if (_pendingPhrase.isNotEmpty) {
+      count += _pendingPhrase.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty).length;
+    }
+    return count;
   }
 
   // Riproduce il tono audio ben definito di START BEEP e vibrazione
@@ -253,22 +285,29 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
   }
 
   Future<void> _stopSession() async {
+    if (_isStopping) return;
+    setState(() {
+      _isStopping = true;
+    });
+
     _sessionTimer?.cancel();
     _sessionTimer = null;
+
+    // 1. Chiedi al motore vocale di interrompere l'acquisizione di nuovo audio
+    await _speech.stop();
+
+    // 2. Concedi un tempo di grazia di 1000ms al motore vocale affinché scarichi
+    // i buffer audio rimanenti ed emetta le ultime parole pronunciate alla fine della frase.
+    await Future.delayed(const Duration(milliseconds: 1000));
+
+    // 3. Salva l'ultima frase pendente ora che tutti i buffer sono stati elaborati
+    _commitPendingPhrase();
+
+    // 4. Ora che la trascrizione è terminata, chiudiamo il canale audio Bluetooth
+    await _stopBluetoothAudio();
     _isSessionActive = false;
 
-    // Se c'erano parole parziali in attesa, aggiungile alle frasi completate
-    if (_pendingPhrase.isNotEmpty) {
-      if (_finalizedPhrases.isEmpty || _finalizedPhrases.last != _pendingPhrase) {
-        _finalizedPhrases.add(_pendingPhrase);
-      }
-      _pendingPhrase = "";
-    }
-
-    await _speech.stop();
-    await _stopBluetoothAudio();
-
-    // Scrive l'intero testo definitivo una sola volta (Zero duplicati, Zero delay)
+    // 5. Scrive l'intero testo definitivo nel file (Zero duplicati, Zero parole tagliate alla fine)
     if (_activeFile != null && await _activeFile!.exists()) {
       final cleanPhrases = <String>[];
       for (final p in _finalizedPhrases) {
@@ -279,11 +318,25 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
       }
 
       if (cleanPhrases.isNotEmpty) {
-        final fullText = cleanPhrases.join('. ');
+        final buffer = StringBuffer();
+        for (int i = 0; i < cleanPhrases.length; i++) {
+          final p = cleanPhrases[i].trim();
+          if (p.isEmpty) continue;
+          if (buffer.isNotEmpty) {
+            final lastChar = buffer.toString().trim().characters.last;
+            if (lastChar != '.' && lastChar != '?' && lastChar != '!' && lastChar != ':') {
+              buffer.write('. ');
+            } else {
+              buffer.write(' ');
+            }
+          }
+          buffer.write(p);
+        }
+        final fullText = buffer.toString().trim();
         final now = DateTime.now();
         final timeStr = "[${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}:${now.second.toString().padLeft(2, '0')}]";
         await _activeFile!.writeAsString("$timeStr $fullText\n\n", mode: FileMode.append, flush: true);
-        _sessionWordCount = fullText.split(RegExp(r'\s+')).length;
+        _sessionWordCount = fullText.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).length;
       }
 
       await _activeFile!.writeAsString(
@@ -293,9 +346,12 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
       );
     }
 
-    setState(() {
-      _isSpeechListening = false;
-    });
+    if (mounted) {
+      setState(() {
+        _isStopping = false;
+        _isSpeechListening = false;
+      });
+    }
 
     await _loadFilesFromStorage();
 
@@ -307,27 +363,28 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
   }
 
   void _startListeningLoop() {
-    if (!_isSessionActive || _speech.isListening) return;
+    if (!_isSessionActive || _isStopping || _speech.isListening) return;
 
     _speech.listen(
       localeId: 'it_IT',
       listenMode: stt.ListenMode.dictation,
       listenFor: const Duration(hours: 2),
-      pauseFor: const Duration(seconds: 4),
+      pauseFor: const Duration(seconds: 10),
       partialResults: true,
       cancelOnError: false,
       onResult: (result) {
         final words = result.recognizedWords.trim();
         if (words.isNotEmpty) {
-          _pendingPhrase = words;
+          setState(() {
+            if (_pendingPhrase.isEmpty || words.length >= _pendingPhrase.length || !words.contains(_pendingPhrase)) {
+              _pendingPhrase = words;
+            }
+          });
         }
 
-        // Se la frase è finalizzata dal motore vocale, memorizzala
+        // Se la frase è finalizzata dal motore vocale, memorizzala subito
         if (result.finalResult && words.isNotEmpty) {
-          if (_finalizedPhrases.isEmpty || _finalizedPhrases.last != words) {
-            _finalizedPhrases.add(words);
-          }
-          _pendingPhrase = "";
+          _commitPendingPhrase();
         }
       },
     );
@@ -530,7 +587,45 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (_isSessionActive)
+              if (_isSessionActive) ...[
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  margin: const EdgeInsets.only(bottom: 12),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF1F5F9),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: const Color(0xFFCBD5E1)),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        _isSpeechListening ? Icons.mic : Icons.mic_none,
+                        size: 20,
+                        color: _isSpeechListening ? const Color(0xFF00796B) : Colors.grey,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          _isStopping
+                              ? 'Completamento trascrizione finale...'
+                              : (_pendingPhrase.isNotEmpty
+                                  ? _pendingPhrase
+                                  : (_finalizedPhrases.isNotEmpty
+                                      ? _finalizedPhrases.last
+                                      : 'In ascolto... parla pure.')),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontStyle: _pendingPhrase.isEmpty && _finalizedPhrases.isEmpty ? FontStyle.italic : FontStyle.normal,
+                            color: const Color(0xFF1E293B),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
                 Padding(
                   padding: const EdgeInsets.only(bottom: 10),
                   child: Row(
@@ -551,31 +646,44 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
                         },
                       ),
                       Text(
-                        'REGISTRAZIONE ATTIVA • ${_formatDuration(_sessionSeconds)} ($_sessionWordCount parole)',
-                        style: const TextStyle(
+                        _isStopping
+                            ? 'ELABORAZIONE FINALE IN CORSO...'
+                            : 'REGISTRAZIONE ATTIVA • ${_formatDuration(_sessionSeconds)} ($_currentWordCount parole)',
+                        style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.bold,
-                          color: Color(0xFFC62828),
+                          color: _isStopping ? const Color(0xFFD97706) : const Color(0xFFC62828),
                           letterSpacing: 0.5,
                         ),
                       ),
                     ],
                   ),
                 ),
+              ],
               SizedBox(
                 width: double.infinity,
                 height: 54,
                 child: ElevatedButton.icon(
-                  onPressed: _toggleSession,
+                  onPressed: _isStopping ? null : _toggleSession,
                   style: ElevatedButton.styleFrom(
                     backgroundColor: _isSessionActive ? const Color(0xFFC62828) : const Color(0xFF00796B),
                     foregroundColor: Colors.white,
+                    disabledBackgroundColor: Colors.grey.shade400,
+                    disabledForegroundColor: Colors.white,
                     elevation: 0,
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
                   ),
-                  icon: Icon(_isSessionActive ? Icons.stop_rounded : Icons.mic_rounded, size: 24),
+                  icon: _isStopping
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                        )
+                      : Icon(_isSessionActive ? Icons.stop_rounded : Icons.mic_rounded, size: 24),
                   label: Text(
-                    _isSessionActive ? 'Arresta e Salva in Oggi' : 'Avvia Nuova Registrazione',
+                    _isStopping
+                        ? 'Salvataggio in corso...'
+                        : (_isSessionActive ? 'Arresta e Salva in Oggi' : 'Avvia Nuova Registrazione'),
                     style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
                   ),
                 ),
