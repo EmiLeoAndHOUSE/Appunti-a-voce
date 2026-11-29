@@ -9,6 +9,9 @@ import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:share_plus/share_plus.dart';
 
+// Canale nativo per supporto auricolari Bluetooth SCO e suono di avvio (Beep ToneGenerator)
+const MethodChannel platformAudio = MethodChannel('appunti_a_voce/audio');
+
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const VoiceDiaryApp());
@@ -91,6 +94,7 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
     _pulseController.dispose();
     _sessionTimer?.cancel();
     _speech.stop();
+    _stopBluetoothAudio();
     super.dispose();
   }
 
@@ -110,12 +114,36 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
     if (!mounted) return;
     if (status == 'listening') {
       setState(() => _isSpeechListening = true);
+      // SUONO DI AVVIO REGISTRAZIONE: BEEP CHIARO E DISTINTO
+      _playStartBeep();
     } else if (status == 'notListening' || status == 'done') {
       setState(() => _isSpeechListening = false);
       if (_isSessionActive) {
         Future.delayed(const Duration(milliseconds: 300), _startListeningLoop);
       }
     }
+  }
+
+  // Riproduce il tono audio ben definito di START BEEP e vibrazione
+  Future<void> _playStartBeep() async {
+    try {
+      HapticFeedback.heavyImpact();
+      await platformAudio.invokeMethod('playStartTone');
+    } catch (_) {}
+  }
+
+  // Attiva microfono auricolari Bluetooth SCO
+  Future<void> _startBluetoothAudio() async {
+    try {
+      await platformAudio.invokeMethod('startBluetoothSco');
+    } catch (_) {}
+  }
+
+  // Disattiva microfono auricolari Bluetooth SCO
+  Future<void> _stopBluetoothAudio() async {
+    try {
+      await platformAudio.invokeMethod('stopBluetoothSco');
+    } catch (_) {}
   }
 
   Future<void> _loadFilesFromStorage() async {
@@ -159,14 +187,19 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
   }
 
   Future<void> _startSession() async {
-    final status = await Permission.microphone.request();
-    if (!status.isGranted) {
+    final micStatus = await Permission.microphone.request();
+    if (!micStatus.isGranted) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Permesso microfono necessario per registrare.')),
         );
       }
       return;
+    }
+
+    // Richiede permesso Bluetooth su Android 12+ se necessario
+    if (await Permission.bluetoothConnect.isDenied) {
+      await Permission.bluetoothConnect.request();
     }
 
     if (!_isServiceEnabled) {
@@ -181,11 +214,16 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
       }
     }
 
+    // 1. Attiva il canale audio degli auricolari Bluetooth (se connessi)
+    await _startBluetoothAudio();
+
+    // 2. Crea il file .txt con Data e Ora nel titolo
     final directory = await getExternalStorageDirectory() ?? await getApplicationDocumentsDirectory();
     final now = DateTime.now();
     final datePart = "${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}";
     final timePart = "${now.hour.toString().padLeft(2, '0')}-${now.minute.toString().padLeft(2, '0')}-${now.second.toString().padLeft(2, '0')}";
     _activeFile = File('${directory.path}/Nota_${datePart}_${timePart}.txt');
+
     await _activeFile!.writeAsString(
       "--- NOTA VOCALE: ${now.toString().split('.')[0]} ---\n\n",
       flush: true,
@@ -211,6 +249,9 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
     _sessionTimer = null;
     _isSessionActive = false;
     await _speech.stop();
+
+    // Disattiva il canale Bluetooth audio
+    await _stopBluetoothAudio();
 
     if (_activeFile != null && await _activeFile!.exists()) {
       await _activeFile!.writeAsString(
@@ -348,7 +389,7 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
                           ),
                           const SizedBox(height: 8),
                           Text(
-                            'Premi il pulsante in basso per iniziare. Ogni appunto vocale verrà salvato come file autonomo e organizzato per giorno.',
+                            'Premi il pulsante in basso per iniziare. Al segnale acustico puoi iniziare a parlare.',
                             textAlign: TextAlign.center,
                             style: TextStyle(fontSize: 14, color: Colors.grey.shade600, height: 1.4),
                           ),
@@ -523,7 +564,7 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
 }
 
 // ===================================================================
-// 2. PAGINA DEL GIORNO: ANTEPRIMA DIRETTA DI TUTTI GLI APPUNTI + INVIO
+// 2. PAGINA DEL GIORNO: ANTEPRIMA DIRETTA ED ESPORTAZIONE UNIFICATA
 // ===================================================================
 class DayDetailScreen extends StatefulWidget {
   final String dayKey;
@@ -545,7 +586,7 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
   late List<File> _files;
   final Set<File> _selectedFiles = {};
   final Map<String, String> _fileContents = {};
-  final Set<String> _expandedFiles = {}; // Per espandere testi molto lunghi
+  final Set<String> _expandedFiles = {};
   bool _isLoadingContent = true;
 
   @override
@@ -560,7 +601,6 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
       if (await file.exists()) {
         try {
           String text = await file.readAsString();
-          // Pulisce le righe di intestazione/chiusura tecniche per mostrare solo il testo parlato pulito
           text = text.replaceAll(RegExp(r'--- (NOTA VOCALE|APPUNTI VOCALI|INIZIO REGISTRAZIONE).*?---\n*', caseSensitive: false), '');
           text = text.replaceAll(RegExp(r'--- (FINE NOTA|FINE REGISTRAZIONE).*?---\n*', caseSensitive: false), '');
           _fileContents[file.path] = text.trim();
@@ -597,27 +637,220 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
     });
   }
 
-  // Invio delle note selezionate (Multi-selezione WhatsApp / Email)
-  void _shareSelectedFiles() {
-    if (_selectedFiles.isEmpty) return;
+  // --- ESPORTAZIONE FILE UNIFICATO CRONOLOGICO (.TXT) ---
+  Future<File> _generateUnifiedTxtFile(List<File> targetFiles) async {
+    // 1. Ordina cronologicamente le registrazioni dal primo del mattino all'ultimo della sera
+    final sorted = List<File>.from(targetFiles)
+      ..sort((a, b) => a.lastModifiedSync().compareTo(b.lastModifiedSync()));
 
-    final xFiles = _selectedFiles.map((f) => XFile(f.path)).toList();
-    Share.shareXFiles(
-      xFiles,
-      subject: '${widget.dayTitle} (${_selectedFiles.length} file .txt)',
-      text: 'Ecco i file delle note vocali selezionate del ${widget.dayTitle}.',
+    final List<String> entries = [];
+
+    for (final file in sorted) {
+      if (await file.exists()) {
+        String raw = await file.readAsString();
+        // Pulisce qualsiasi tag tecnico o riga vuota
+        String clean = raw
+            .replaceAll(RegExp(r'--- (NOTA VOCALE|APPUNTI VOCALI|INIZIO REGISTRAZIONE).*?---\n*', caseSensitive: false), '')
+            .replaceAll(RegExp(r'--- (FINE NOTA|FINE REGISTRAZIONE).*?---\n*', caseSensitive: false), '')
+            .trim();
+
+        if (clean.isNotEmpty) {
+          final timeStr = _formatTime(file.lastModifiedSync());
+          if (!clean.startsWith('[')) {
+            entries.add('[$timeStr] $clean');
+          } else {
+            entries.add(clean);
+          }
+        }
+      }
+    }
+
+    final unifiedText = entries.join('\n\n');
+    final tempDir = await getTemporaryDirectory();
+    final fileName = "Appunti_${widget.dayKey}.txt";
+    final unifiedFile = File('${tempDir.path}/$fileName');
+    await unifiedFile.writeAsString(unifiedText, flush: true);
+    return unifiedFile;
+  }
+
+  // Mostra menu di invio per i file selezionati o per l'intera giornata
+  void _showExportOptionsModal(List<File> targetFiles, String label) {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(color: const Color(0xFFE0F2F1), borderRadius: BorderRadius.circular(12)),
+                    child: const Icon(Icons.file_upload_outlined, color: Color(0xFF00796B), size: 24),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('Esporta $label', style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+                        Text('${targetFiles.length} ${targetFiles.length == 1 ? "appunto vocale" : "appunti vocali"}', style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 18),
+
+              // 1. FILE UNIFICATO .TXT (Opzione predefinita e richiesta)
+              _buildExportTile(
+                icon: Icons.text_snippet_outlined,
+                iconColor: const Color(0xFF00796B),
+                title: 'Unifica in un unico file .TXT',
+                subtitle: 'Crea un solo file con orari e messaggi in ordine cronologico',
+                onTap: () async {
+                  Navigator.pop(ctx);
+                  final unifiedFile = await _generateUnifiedTxtFile(targetFiles);
+                  Share.shareXFiles(
+                    [XFile(unifiedFile.path)],
+                    subject: 'Appunti unificati ${widget.dayTitle}',
+                    text: 'In allegato il riepilogo cronologico degli appunti di ${widget.dayTitle}.',
+                  );
+                },
+              ),
+
+              const SizedBox(height: 10),
+
+              // 2. FILE PDF UNIFICATO
+              _buildExportTile(
+                icon: Icons.picture_as_pdf_outlined,
+                iconColor: Colors.red.shade700,
+                title: 'Esporta come unico PDF',
+                subtitle: 'Tutte le note del giorno impaginate in un singolo documento PDF',
+                onTap: () async {
+                  Navigator.pop(ctx);
+                  await _exportUnifiedPdf(targetFiles);
+                },
+              ),
+
+              const SizedBox(height: 10),
+
+              // 3. FILE SINGOLI SEPARATI
+              _buildExportTile(
+                icon: Icons.folder_copy_outlined,
+                iconColor: Colors.blue.shade700,
+                title: 'Invia come file singoli separati',
+                subtitle: 'Allega ciascuna registrazione come file .txt autonomo',
+                onTap: () {
+                  Navigator.pop(ctx);
+                  final xFiles = targetFiles.map((f) => XFile(f.path)).toList();
+                  Share.shareXFiles(
+                    xFiles,
+                    subject: '${widget.dayTitle} (${targetFiles.length} file .txt)',
+                    text: 'In allegato le note vocali di ${widget.dayTitle}.',
+                  );
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
-  // Invio di tutte le note della giornata insieme
-  void _shareAllDayFiles() {
-    if (_files.isEmpty) return;
-    final xFiles = _files.map((f) => XFile(f.path)).toList();
-    Share.shareXFiles(
-      xFiles,
-      subject: 'Tutti gli appunti del ${widget.dayTitle} (${_files.length} file)',
-      text: 'In allegato tutti i file di trascrizione vocale del ${widget.dayTitle}.',
+  Widget _buildExportTile({
+    required IconData icon,
+    required Color iconColor,
+    required String title,
+    required String subtitle,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(14),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        decoration: BoxDecoration(
+          border: Border.all(color: Colors.grey.shade200),
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(color: iconColor.withOpacity(0.12), borderRadius: BorderRadius.circular(10)),
+              child: Icon(icon, color: iconColor, size: 24),
+            ),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(title, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: Color(0xFF0F172A))),
+                  const SizedBox(height: 2),
+                  Text(subtitle, style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
+                ],
+              ),
+            ),
+            const Icon(Icons.chevron_right, color: Colors.grey),
+          ],
+        ),
+      ),
     );
+  }
+
+  // Genera ed esporta PDF unificato cronologico
+  Future<void> _exportUnifiedPdf(List<File> targetFiles) async {
+    final sorted = List<File>.from(targetFiles)
+      ..sort((a, b) => a.lastModifiedSync().compareTo(b.lastModifiedSync()));
+
+    final pdf = pw.Document();
+    final List<pw.Widget> widgets = [];
+
+    widgets.add(pw.Header(
+      level: 0,
+      child: pw.Text("Riepilogo Appunti - ${widget.dayTitle}", style: pw.TextStyle(fontSize: 20, fontWeight: pw.FontWeight.bold)),
+    ));
+    widgets.add(pw.Text("Totale appunti: ${sorted.length}", style: const pw.TextStyle(fontSize: 10, color: PdfColors.grey700)));
+    widgets.add(pw.Divider());
+    widgets.add(pw.SizedBox(height: 8));
+
+    for (final f in sorted) {
+      final timeStr = _formatTime(f.lastModifiedSync());
+      final text = _fileContents[f.path] ?? await f.readAsString();
+      widgets.add(
+        pw.Container(
+          margin: const pw.EdgeInsets.only(bottom: 12),
+          child: pw.Column(
+            crossAxisAlignment: pw.CrossAxisAlignment.start,
+            children: [
+              pw.Text("[$timeStr]", style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 12, color: PdfColors.teal)),
+              pw.SizedBox(height: 2),
+              pw.Text(text, style: const pw.TextStyle(fontSize: 12, lineSpacing: 2)),
+            ],
+          ),
+        ),
+      );
+    }
+
+    pdf.addPage(
+      pw.MultiPage(
+        pageFormat: PdfPageFormat.a4,
+        margin: const pw.EdgeInsets.all(32),
+        build: (pw.Context context) => widgets,
+      ),
+    );
+
+    final tempDir = await getTemporaryDirectory();
+    final pdfFile = File('${tempDir.path}/Appunti_${widget.dayKey}.pdf');
+    await pdfFile.writeAsBytes(await pdf.save());
+
+    Share.shareXFiles([XFile(pdfFile.path)], subject: 'Appunti PDF ${widget.dayTitle}');
   }
 
   // Eliminazione note selezionate
@@ -627,7 +860,7 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Elimina Note Selezionate'),
-        content: Text('Sei sicuro di voler eliminare $count file .txt da questa giornata?'),
+        content: Text('Sei sicuro di voler eliminare definitivamente $count file .txt da questa giornata?'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Annulla')),
           FilledButton(
@@ -673,35 +906,6 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
       subject: 'Appunto Vocale ore $timeStr - ${widget.dayTitle}',
       text: 'In allegato il file di testo .txt della registrazione.',
     );
-  }
-
-  // Esporta singola nota o giorno in PDF
-  Future<void> _exportPdf(File txtFile) async {
-    final content = _fileContents[txtFile.path] ?? await txtFile.readAsString();
-    final timeStr = _formatTime(txtFile.lastModifiedSync());
-    final pdf = pw.Document();
-
-    pdf.addPage(
-      pw.MultiPage(
-        pageFormat: PdfPageFormat.a4,
-        margin: const pw.EdgeInsets.all(32),
-        build: (pw.Context context) => [
-          pw.Header(
-            level: 0,
-            child: pw.Text("Appunto Vocale delle ore $timeStr", style: pw.TextStyle(fontSize: 18, fontWeight: pw.FontWeight.bold)),
-          ),
-          pw.Text("Giorno: ${widget.dayTitle}", style: const pw.TextStyle(fontSize: 10, color: PdfColors.grey700)),
-          pw.SizedBox(height: 12),
-          pw.Paragraph(text: content, style: const pw.TextStyle(fontSize: 12, lineSpacing: 2)),
-        ],
-      ),
-    );
-
-    final pdfPath = txtFile.path.replaceAll('.txt', '.pdf');
-    final pdfFile = File(pdfPath);
-    await pdfFile.writeAsBytes(await pdf.save());
-
-    Share.shareXFiles([XFile(pdfFile.path)], subject: 'Appunto PDF ore $timeStr');
   }
 
   // Elimina singolo file
@@ -759,7 +963,7 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
           children: [
             Text(widget.dayTitle, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 17)),
             Text(
-              '${_files.length} ${_files.length == 1 ? "file .txt salvato" : "file .txt salvati"}',
+              '${_files.length} ${_files.length == 1 ? "file salvato" : "file salvati"}',
               style: TextStyle(fontSize: 12, color: Colors.grey.shade600, fontWeight: FontWeight.normal),
             ),
           ],
@@ -830,19 +1034,17 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            // 1. INTESTAZIONE CARD: Spunta di selezione + Orario + Azioni rapide
+                            // 1. INTESTAZIONE CARD
                             Padding(
                               padding: const EdgeInsets.fromLTRB(8, 8, 8, 4),
                               child: Row(
                                 children: [
-                                  // Checkbox per la selezione
                                   Checkbox(
                                     value: isSelected,
                                     activeColor: const Color(0xFF00796B),
                                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(5)),
                                     onChanged: (_) => _toggleSelection(file),
                                   ),
-                                  // Orario e Peso
                                   Expanded(
                                     child: Column(
                                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -862,7 +1064,6 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
                                       ],
                                     ),
                                   ),
-                                  // Azioni rapide singole: WhatsApp & Email & Menu
                                   IconButton(
                                     icon: const Icon(Icons.chat_bubble_outline, color: Color(0xFF25D366), size: 20),
                                     tooltip: 'Invia questa nota su WhatsApp',
@@ -877,7 +1078,6 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
                                     icon: const Icon(Icons.more_vert, size: 20, color: Colors.grey),
                                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
                                     onSelected: (val) {
-                                      if (val == 'pdf') _exportPdf(file);
                                       if (val == 'copy') {
                                         Clipboard.setData(ClipboardData(text: content));
                                         ScaffoldMessenger.of(context).showSnackBar(
@@ -887,16 +1087,6 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
                                       if (val == 'delete') _deleteSingleFile(file);
                                     },
                                     itemBuilder: (ctx) => [
-                                      const PopupMenuItem(
-                                        value: 'pdf',
-                                        child: Row(
-                                          children: [
-                                            Icon(Icons.picture_as_pdf_outlined, color: Colors.red, size: 18),
-                                            SizedBox(width: 10),
-                                            Text('Esporta come PDF'),
-                                          ],
-                                        ),
-                                      ),
                                       const PopupMenuItem(
                                         value: 'copy',
                                         child: Row(
@@ -923,7 +1113,7 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
                               ),
                             ),
 
-                            // 2. CORPO CARD: ANTEPRIMA DIRETTA DEL TESTO TRASCRITTO
+                            // 2. ANTEPRIMA TESTO TRASCRITTO
                             Padding(
                               padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
                               child: Container(
@@ -979,7 +1169,7 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
                   ),
       ),
 
-      // 3. BARRA IN BASSO: Invio di gruppo o dell'intera giornata
+      // 3. BARRA IN BASSO: ESPORTAZIONE UNIFICATA O ELIMINAZIONE
       bottomNavigationBar: _files.isEmpty
           ? null
           : SafeArea(
@@ -998,7 +1188,6 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
                 child: hasSelection
                     ? Row(
                         children: [
-                          // Elimina parziale
                           OutlinedButton.icon(
                             onPressed: _deleteSelectedFiles,
                             style: OutlinedButton.styleFrom(
@@ -1011,10 +1200,12 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
                             label: Text('Elimina (${_selectedFiles.length})'),
                           ),
                           const SizedBox(width: 10),
-                          // Invia parziale selezionato
                           Expanded(
                             child: FilledButton.icon(
-                              onPressed: _shareSelectedFiles,
+                              onPressed: () => _showExportOptionsModal(
+                                _selectedFiles.toList(),
+                                "${_selectedFiles.length} note selezionate",
+                              ),
                               style: FilledButton.styleFrom(
                                 backgroundColor: const Color(0xFF00796B),
                                 padding: const EdgeInsets.symmetric(vertical: 12),
@@ -1031,16 +1222,19 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
                       )
                     : SizedBox(
                         width: double.infinity,
-                        height: 50,
+                        height: 52,
                         child: FilledButton.icon(
-                          onPressed: _shareAllDayFiles,
+                          onPressed: () => _showExportOptionsModal(
+                            _files,
+                            "tutte le note del giorno",
+                          ),
                           style: FilledButton.styleFrom(
                             backgroundColor: const Color(0xFF00796B),
                             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
                           ),
                           icon: const Icon(Icons.share, size: 20),
                           label: Text(
-                            'Spedisci Tutte le Note del Giorno (${_files.length})',
+                            'Esporta Note del Giorno (${_files.length})',
                             style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
                           ),
                         ),
