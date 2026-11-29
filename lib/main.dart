@@ -333,16 +333,6 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
     }
   }
 
-    await _activeFile!.writeAsString(line, mode: FileMode.append, flush: true);
-    final words = phrase.split(RegExp(r'\s+')).length;
-
-    if (mounted) {
-      setState(() {
-        _sessionWordCount += words;
-      });
-    }
-  }
-
   String _formatDuration(int seconds) {
     final m = (seconds % 3600) ~/ 60;
     final s = seconds % 60;
