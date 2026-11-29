@@ -72,6 +72,8 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
   int _sessionSeconds = 0;
   int _sessionWordCount = 0;
 
+  String _pendingPhrase = "";
+
   late AnimationController _pulseController;
 
   Map<String, List<File>> _groupedDays = {};
@@ -114,12 +116,15 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
     if (!mounted) return;
     if (status == 'listening') {
       setState(() => _isSpeechListening = true);
-      // SUONO DI AVVIO REGISTRAZIONE: BEEP CHIARO E DISTINTO
-      _playStartBeep();
     } else if (status == 'notListening' || status == 'done') {
       setState(() => _isSpeechListening = false);
+      // Salva subito eventuali parole parziali pronunciate prima della pausa
+      if (_pendingPhrase.isNotEmpty) {
+        _appendPhraseToDisk(_pendingPhrase);
+        _pendingPhrase = "";
+      }
       if (_isSessionActive) {
-        Future.delayed(const Duration(milliseconds: 300), _startListeningLoop);
+        Future.delayed(const Duration(milliseconds: 250), _startListeningLoop);
       }
     }
   }
@@ -132,7 +137,7 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
     } catch (_) {}
   }
 
-  // Attiva microfono auricolari Bluetooth SCO
+  // Attiva microfono auricolari Bluetooth SCO (solo se auricolari connessi)
   Future<void> _startBluetoothAudio() async {
     try {
       await platformAudio.invokeMethod('startBluetoothSco');
@@ -214,7 +219,9 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
       }
     }
 
-    // 1. Attiva il canale audio degli auricolari Bluetooth (se connessi)
+    _pendingPhrase = "";
+
+    // 1. Configura audio (attiva Bluetooth SCO solo se auricolari connessi)
     await _startBluetoothAudio();
 
     // 2. Crea il file .txt con Data e Ora nel titolo
@@ -241,6 +248,11 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
       }
     });
 
+    // 3. Suono BEEP prima di aprire il microfono per evitare cancellazione dell'eco
+    await _playStartBeep();
+    await Future.delayed(const Duration(milliseconds: 280));
+
+    // 4. Avvia l'ascolto su microfono pulito e pronto
     _startListeningLoop();
   }
 
@@ -248,9 +260,14 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
     _sessionTimer?.cancel();
     _sessionTimer = null;
     _isSessionActive = false;
-    await _speech.stop();
 
-    // Disattiva il canale Bluetooth audio
+    // FONDAMENTALE: Se ci sono parole parziali nel buffer, salvale ORA su disco prima di chiudere!
+    if (_pendingPhrase.isNotEmpty) {
+      await _appendPhraseToDisk(_pendingPhrase);
+      _pendingPhrase = "";
+    }
+
+    await _speech.stop();
     await _stopBluetoothAudio();
 
     if (_activeFile != null && await _activeFile!.exists()) {
@@ -281,22 +298,40 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
       localeId: 'it_IT',
       listenMode: stt.ListenMode.dictation,
       listenFor: const Duration(hours: 2),
-      pauseFor: const Duration(seconds: 5),
+      pauseFor: const Duration(seconds: 4),
       partialResults: true,
+      cancelOnError: false,
       onResult: (result) {
-        if (result.finalResult && result.recognizedWords.trim().isNotEmpty) {
-          _appendPhraseToDisk(result.recognizedWords.trim());
+        final words = result.recognizedWords.trim();
+        if (words.isNotEmpty) {
+          _pendingPhrase = words;
+        }
+
+        // Se la frase è finalizzata dal motore, scrivila su disco
+        if (result.finalResult && _pendingPhrase.isNotEmpty) {
+          _appendPhraseToDisk(_pendingPhrase);
+          _pendingPhrase = "";
         }
       },
     );
   }
 
   Future<void> _appendPhraseToDisk(String phrase) async {
-    if (_activeFile == null) return;
+    if (_activeFile == null || phrase.trim().isEmpty) return;
 
     final now = DateTime.now();
     final timeStr = "[${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}:${now.second.toString().padLeft(2, '0')}]";
     final line = "$timeStr $phrase\n\n";
+
+    await _activeFile!.writeAsString(line, mode: FileMode.append, flush: true);
+    final words = phrase.split(RegExp(r'\s+')).length;
+
+    if (mounted) {
+      setState(() {
+        _sessionWordCount += words;
+      });
+    }
+  }
 
     await _activeFile!.writeAsString(line, mode: FileMode.append, flush: true);
     final words = phrase.split(RegExp(r'\s+')).length;

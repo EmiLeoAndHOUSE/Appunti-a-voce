@@ -1,8 +1,10 @@
 package com.example.voice_to_file_app
 
 import android.content.Context
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.ToneGenerator
+import android.os.Build
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -20,10 +22,33 @@ class MainActivity: FlutterActivity() {
             when (call.method) {
                 "startBluetoothSco" -> {
                     try {
-                        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-                        audioManager.startBluetoothSco()
-                        audioManager.isBluetoothScoOn = true
-                        result.success(true)
+                        var isBtConnected = false
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            val devices = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+                            for (device in devices) {
+                                if (device.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                                    device.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                                    device.type == AudioDeviceInfo.TYPE_BLE_HEADSET) {
+                                    isBtConnected = true
+                                    break
+                                }
+                            }
+                        } else {
+                            @Suppress("DEPRECATION")
+                            isBtConnected = audioManager.isBluetoothA2dpOn || audioManager.isBluetoothScoOn
+                        }
+
+                        if (isBtConnected) {
+                            // Se gli auricolari Bluetooth sono connessi, attiva instradamento SCO
+                            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                            audioManager.startBluetoothSco()
+                            audioManager.isBluetoothScoOn = true
+                        } else {
+                            // Altrimenti usa il microfono standard del telefono in alta sensibilità (MODE_NORMAL)
+                            audioManager.mode = AudioManager.MODE_NORMAL
+                            audioManager.isBluetoothScoOn = false
+                        }
+                        result.success(isBtConnected)
                     } catch (e: Exception) {
                         result.error("SCO_ERROR", e.message, null)
                     }
@@ -41,10 +66,10 @@ class MainActivity: FlutterActivity() {
                 "playStartTone" -> {
                     try {
                         if (toneGenerator == null) {
-                            toneGenerator = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 100)
+                            toneGenerator = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 95)
                         }
-                        // Suono di beep chiaro e prolungato (350ms)
-                        toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP2, 350)
+                        // Suono di avviso secco e chiaro (200ms)
+                        toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP2, 200)
                         result.success(true)
                     } catch (e: Exception) {
                         result.error("TONE_ERROR", e.message, null)
