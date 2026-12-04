@@ -52,6 +52,7 @@ jobs:
               </queries>
           '''
           data = data.replace('<application', perms + '\n    <application')
+          data = data.replace('android:label=\"voice_to_file_app\"', 'android:label=\"Appunti a Voce\"')
           with open('android/app/src/main/AndroidManifest.xml', 'w') as f:
               f.write(data)
           "

@@ -9,12 +9,61 @@ import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:share_plus/share_plus.dart';
 
-// Canale nativo per supporto auricolari Bluetooth SCO e suono di avvio (Beep ToneGenerator)
+// Canale nativo per supporto auricolari Bluetooth (SCO / BLE), screen wake lock e start beep
 const MethodChannel platformAudio = MethodChannel('appunti_a_voce/audio');
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const VoiceDiaryApp());
+}
+
+// ==========================================
+// FUNZIONI DI UTILITA CONDIVISE
+// ==========================================
+DateTime extractNoteDateTime(File file) {
+  final name = file.uri.pathSegments.last;
+  final match = RegExp(r'Nota_(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})\.txt').firstMatch(name);
+  if (match != null) {
+    return DateTime(
+      int.parse(match.group(1)!),
+      int.parse(match.group(2)!),
+      int.parse(match.group(3)!),
+      int.parse(match.group(4)!),
+      int.parse(match.group(5)!),
+      int.parse(match.group(6)!),
+    );
+  }
+  return file.lastModifiedSync();
+}
+
+String formatNoteTime(DateTime date) {
+  return "${date.hour.toString().padLeft(2, '0')}:${date.minute.toString().padLeft(2, '0')}:${date.second.toString().padLeft(2, '0')}";
+}
+
+String formatFileBytes(int bytes) {
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+  return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
+}
+
+String stripNoteWrapper(String raw) {
+  return raw
+      .replaceAll(RegExp(r'--- (NOTA VOCALE|APPUNTI VOCALI|INIZIO REGISTRAZIONE).*?---\n*', caseSensitive: false), '')
+      .replaceAll(RegExp(r'--- (FINE NOTA|FINE REGISTRAZIONE).*?---\n*', caseSensitive: false), '')
+      .trim();
+}
+
+String sanitizeForPdf(String input) {
+  return input
+      .replaceAll('€', 'EUR ')
+      .replaceAll('’', "'")
+      .replaceAll('‘', "'")
+      .replaceAll('“', '"')
+      .replaceAll('”', '"')
+      .replaceAll('–', '-')
+      .replaceAll('—', '-')
+      .replaceAll('…', '...')
+      .replaceAll(RegExp(r'[^\x00-\xFF]'), '');
 }
 
 class VoiceDiaryApp extends StatelessWidget {
@@ -60,18 +109,30 @@ class DaysHomeScreen extends StatefulWidget {
   State<DaysHomeScreen> createState() => _DaysHomeScreenState();
 }
 
-class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProviderStateMixin {
+class _DaysHomeScreenState extends State<DaysHomeScreen>
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   final stt.SpeechToText _speech = stt.SpeechToText();
 
   bool _isServiceEnabled = false;
+  bool _isStarting = false;
   bool _isSessionActive = false;
   bool _isStopping = false;
   bool _isSpeechListening = false;
 
+  bool _useBluetoothMic = true;
+  bool _isBluetoothConnected = false;
+  bool _isBluetoothAudioActive = false;
+  String _bluetoothDeviceName = "";
+
+  double _soundLevel = 0.0;
+  String? _liveErrorMessage;
+
   File? _activeFile;
   Timer? _sessionTimer;
+  Timer? _restartTimer;
+  Timer? _watchdogTimer;
+  Completer<void>? _stopCompleter;
   int _sessionSeconds = 0;
-  int _sessionWordCount = 0;
 
   String _pendingPhrase = "";
   final List<String> _finalizedPhrases = [];
@@ -84,32 +145,87 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _pulseController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1000),
     )..repeat(reverse: true);
 
     _initSpeechEngine();
+    _refreshBluetoothStatus();
     _loadFilesFromStorage();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _pulseController.dispose();
     _sessionTimer?.cancel();
+    _restartTimer?.cancel();
+    _watchdogTimer?.cancel();
     _speech.stop();
     _stopBluetoothAudio();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && !_isSessionActive) {
+      _refreshBluetoothStatus();
+    }
+  }
+
+  Future<void> _refreshBluetoothStatus() async {
+    try {
+      final res = await platformAudio.invokeMethod<dynamic>('getBluetoothStatus');
+      if (res is Map && mounted) {
+        setState(() {
+          _isBluetoothConnected = res['connected'] == true;
+          _bluetoothDeviceName = (res['deviceName'] ?? '').toString();
+        });
+      }
+    } catch (_) {}
   }
 
   Future<void> _initSpeechEngine() async {
     _isServiceEnabled = await _speech.initialize(
       onStatus: _onSpeechStatus,
       onError: (err) {
+        _watchdogTimer?.cancel();
         _commitPendingPhrase();
-        if (_isSessionActive && !_isStopping) {
-          Future.delayed(const Duration(milliseconds: 600), _startListeningLoop);
+
+        if (_isStopping) {
+          if (_stopCompleter != null && !_stopCompleter!.isCompleted) {
+            _stopCompleter!.complete();
+          }
+          return;
         }
+
+        if (!_isSessionActive) return;
+
+        final msg = err.errorMsg.toLowerCase();
+        // Errori normali di silenzio o nessuna parola: riavvio silenzioso e rapido
+        if (msg.contains('timeout') || msg.contains('no_match')) {
+          _scheduleListeningRestart(const Duration(milliseconds: 300));
+          return;
+        }
+
+        if (mounted) {
+          setState(() {
+            if (msg.contains('network')) {
+              _liveErrorMessage = 'Rete instabile: controllo connessione vocale...';
+            } else if (msg.contains('audio')) {
+              _liveErrorMessage = 'Flusso audio microfono interrotto, riconnessione...';
+            } else if (!msg.contains('busy')) {
+              _liveErrorMessage = 'Avviso vocale: ${err.errorMsg}';
+            }
+          });
+        }
+
+        final retryDelay = msg.contains('busy')
+            ? const Duration(milliseconds: 900)
+            : const Duration(milliseconds: 600);
+        _scheduleListeningRestart(retryDelay);
       },
     );
     if (mounted) setState(() {});
@@ -119,11 +235,10 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
     final text = _pendingPhrase.trim();
     if (text.isNotEmpty) {
       if (_finalizedPhrases.isEmpty || _finalizedPhrases.last != text) {
-        // Se la nuova frase include ed estende la precedente, sostituiscila con la versione più completa
         if (_finalizedPhrases.isNotEmpty && text.startsWith(_finalizedPhrases.last)) {
           _finalizedPhrases[_finalizedPhrases.length - 1] = text;
         } else if (_finalizedPhrases.isNotEmpty && _finalizedPhrases.last.startsWith(text)) {
-          // La frase già presente è più completa del frammento parziale
+          // La frase gia memorizzata e' piu completa
         } else {
           _finalizedPhrases.add(text);
         }
@@ -132,16 +247,46 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
     }
   }
 
+  void _scheduleListeningRestart(Duration delay) {
+    _restartTimer?.cancel();
+    if (!_isSessionActive || _isStopping) return;
+    _restartTimer = Timer(delay, () {
+      if (_isSessionActive && !_isStopping) {
+        _startListeningLoop();
+      }
+    });
+  }
+
   void _onSpeechStatus(String status) {
     if (!mounted) return;
     if (status == 'listening') {
+      _watchdogTimer?.cancel();
       setState(() => _isSpeechListening = true);
-    } else if (status == 'notListening' || status == 'done') {
-      setState(() => _isSpeechListening = false);
-      // Salva sempre ogni parola in attesa prima che il ciclo si chiuda o riparta
-      _commitPendingPhrase();
+    } else if (status == 'notListening') {
+      setState(() {
+        _isSpeechListening = false;
+        _soundLevel = 0.0;
+      });
+      // Non riavviamo subito su 'notListening' perche il motore sta ancora decodificando
+      // le parole finali. Watchdog di sicurezza nel caso 'done' non arrivi.
+      _watchdogTimer?.cancel();
       if (_isSessionActive && !_isStopping) {
-        Future.delayed(const Duration(milliseconds: 250), _startListeningLoop);
+        _watchdogTimer = Timer(const Duration(milliseconds: 2200), () {
+          _commitPendingPhrase();
+          _scheduleListeningRestart(const Duration(milliseconds: 250));
+        });
+      }
+    } else if (status == 'done') {
+      _watchdogTimer?.cancel();
+      setState(() {
+        _isSpeechListening = false;
+        _soundLevel = 0.0;
+      });
+      _commitPendingPhrase();
+      if (_isStopping && _stopCompleter != null && !_stopCompleter!.isCompleted) {
+        _stopCompleter!.complete();
+      } else if (_isSessionActive && !_isStopping) {
+        _scheduleListeningRestart(const Duration(milliseconds: 280));
       }
     }
   }
@@ -157,22 +302,29 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
     return count;
   }
 
-  // Riproduce il tono audio ben definito di START BEEP e vibrazione
-  Future<void> _playStartBeep() async {
+  // Riproduce il tono audio di START BEEP sul canale corretto (Bluetooth voice o notifica)
+  Future<void> _playStartBeep({required bool bluetoothActive}) async {
     try {
       HapticFeedback.heavyImpact();
-      await platformAudio.invokeMethod('playStartTone');
+      await platformAudio.invokeMethod('playStartTone', {'bluetoothActive': bluetoothActive});
     } catch (_) {}
   }
 
-  // Attiva microfono auricolari Bluetooth SCO (solo se auricolari connessi)
-  Future<void> _startBluetoothAudio() async {
+  // Attiva microfono auricolari Bluetooth (SCO / BLE) e attende che il canale sia pronto
+  Future<Map<String, dynamic>> _startBluetoothAudio({required bool useBluetooth}) async {
     try {
-      await platformAudio.invokeMethod('startBluetoothSco');
+      final res = await platformAudio.invokeMethod<dynamic>(
+        'startBluetoothSco',
+        {'useBluetooth': useBluetooth},
+      );
+      if (res is Map) {
+        return Map<String, dynamic>.from(res);
+      }
     } catch (_) {}
+    return {'active': false, 'connected': false, 'deviceName': '', 'mode': 'phone'};
   }
 
-  // Disattiva microfono auricolari Bluetooth SCO
+  // Disattiva microfono auricolari Bluetooth e ripristina audio normale
   Future<void> _stopBluetoothAudio() async {
     try {
       await platformAudio.invokeMethod('stopBluetoothSco');
@@ -189,13 +341,13 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
 
     final Map<String, List<File>> groups = {};
     for (final file in allFiles) {
-      final date = file.lastModifiedSync();
+      final date = extractNoteDateTime(file);
       final key = "${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}";
       groups.putIfAbsent(key, () => []).add(file);
     }
 
     groups.forEach((key, list) {
-      list.sort((a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()));
+      list.sort((a, b) => extractNoteDateTime(b).compareTo(extractNoteDateTime(a)));
     });
 
     final sortedKeys = groups.keys.toList()..sort((a, b) => b.compareTo(a));
@@ -212,6 +364,7 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
   }
 
   Future<void> _toggleSession() async {
+    if (_isStarting || _isStopping) return;
     if (_isSessionActive) {
       await _stopSession();
     } else {
@@ -246,11 +399,24 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
       }
     }
 
+    setState(() {
+      _isStarting = true;
+      _liveErrorMessage = null;
+      _soundLevel = 0.0;
+    });
+
     _pendingPhrase = "";
     _finalizedPhrases.clear();
+    _restartTimer?.cancel();
+    _watchdogTimer?.cancel();
 
-    // 1. Configura audio (Bluetooth SCO solo se auricolari connessi)
-    await _startBluetoothAudio();
+    // 1. Configura routing audio e attendi la reale apertura del microfono Bluetooth (se connesso e abilitato)
+    final routeInfo = await _startBluetoothAudio(useBluetooth: _useBluetoothMic);
+    final btActive = routeInfo['active'] == true;
+    final btConnected = routeInfo['connected'] == true;
+    final btName = (routeInfo['deviceName'] ?? '').toString();
+
+    if (!mounted) return;
 
     // 2. Crea il file .txt con Data e Ora nel titolo
     final directory = await getExternalStorageDirectory() ?? await getApplicationDocumentsDirectory();
@@ -265,9 +431,12 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
     );
 
     setState(() {
+      _isStarting = false;
       _isSessionActive = true;
+      _isBluetoothAudioActive = btActive;
+      _isBluetoothConnected = btConnected;
+      _bluetoothDeviceName = btName;
       _sessionSeconds = 0;
-      _sessionWordCount = 0;
     });
 
     _sessionTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
@@ -276,12 +445,14 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
       }
     });
 
-    // 3. Suono BEEP prima di aprire il microfono per evitare cancellazione dell'eco
-    await _playStartBeep();
-    await Future.delayed(const Duration(milliseconds: 280));
+    // 3. Suono BEEP sul canale audio gia pronto e attesa di 350ms prima di aprire il microfono vocale
+    await _playStartBeep(bluetoothActive: btActive);
+    await Future.delayed(const Duration(milliseconds: 350));
 
-    // 4. Avvia l'ascolto su microfono pulito e pronto
-    _startListeningLoop();
+    // 4. Avvia ascolto vocale
+    if (_isSessionActive && !_isStopping) {
+      _startListeningLoop();
+    }
   }
 
   Future<void> _stopSession() async {
@@ -292,22 +463,30 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
 
     _sessionTimer?.cancel();
     _sessionTimer = null;
+    _restartTimer?.cancel();
+    _watchdogTimer?.cancel();
 
-    // 1. Chiedi al motore vocale di interrompere l'acquisizione di nuovo audio
+    // 1. Chiedi al motore vocale di fermare l'acquisizione audio e attendi il risultato finale
+    _stopCompleter = Completer<void>();
     await _speech.stop();
 
-    // 2. Concedi un tempo di grazia di 1000ms al motore vocale affinché scarichi
-    // i buffer audio rimanenti ed emetta le ultime parole pronunciate alla fine della frase.
-    await Future.delayed(const Duration(milliseconds: 1000));
+    await _stopCompleter!.future.timeout(
+      const Duration(milliseconds: 1100),
+      onTimeout: () {},
+    );
+    // Breve margine aggiuntivo per eventuali callback finali in coda
+    await Future.delayed(const Duration(milliseconds: 150));
 
-    // 3. Salva l'ultima frase pendente ora che tutti i buffer sono stati elaborati
+    // 2. Consolida eventuale frase ancora in attesa
     _commitPendingPhrase();
 
-    // 4. Ora che la trascrizione è terminata, chiudiamo il canale audio Bluetooth
+    // 3. Chiudi il canale Bluetooth solo dopo che tutta la trascrizione e' terminata
     await _stopBluetoothAudio();
     _isSessionActive = false;
 
-    // 5. Scrive l'intero testo definitivo nel file (Zero duplicati, Zero parole tagliate alla fine)
+    bool savedNonEmpty = false;
+
+    // 4. Salva il testo definitivo (o rimuovi il file se non e' stata rilevata alcuna parola)
     if (_activeFile != null && await _activeFile!.exists()) {
       final cleanPhrases = <String>[];
       for (final p in _finalizedPhrases) {
@@ -334,30 +513,42 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
         }
         final fullText = buffer.toString().trim();
         final now = DateTime.now();
-        final timeStr = "[${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}:${now.second.toString().padLeft(2, '0')}]";
+        final timeStr = "[${formatNoteTime(now)}]";
         await _activeFile!.writeAsString("$timeStr $fullText\n\n", mode: FileMode.append, flush: true);
-        _sessionWordCount = fullText.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).length;
+        await _activeFile!.writeAsString(
+          "--- FINE NOTA ---\n",
+          mode: FileMode.append,
+          flush: true,
+        );
+        savedNonEmpty = true;
+      } else {
+        await _activeFile!.delete();
       }
-
-      await _activeFile!.writeAsString(
-        "--- FINE NOTA ---\n",
-        mode: FileMode.append,
-        flush: true,
-      );
     }
 
     if (mounted) {
       setState(() {
         _isStopping = false;
         _isSpeechListening = false;
+        _isBluetoothAudioActive = false;
+        _soundLevel = 0.0;
+        _liveErrorMessage = null;
       });
     }
 
     await _loadFilesFromStorage();
+    _refreshBluetoothStatus();
 
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Nuovo appunto salvato nel giorno di oggi!')),
+        SnackBar(
+          content: Text(
+            savedNonEmpty
+                ? 'Nuovo appunto salvato nel giorno di oggi!'
+                : 'Nessuna parola rilevata: controlla il microfono e riprova.',
+          ),
+          backgroundColor: savedNonEmpty ? null : const Color(0xFFD97706),
+        ),
       );
     }
   }
@@ -367,24 +558,41 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
 
     _speech.listen(
       localeId: 'it_IT',
-      listenMode: stt.ListenMode.dictation,
       listenFor: const Duration(hours: 2),
       pauseFor: const Duration(seconds: 10),
-      partialResults: true,
-      cancelOnError: false,
+      listenOptions: stt.SpeechListenOptions(
+        listenMode: stt.ListenMode.dictation,
+        partialResults: true,
+        cancelOnError: false,
+      ),
+      onSoundLevelChange: (level) {
+        if (!mounted || !_isSessionActive) return;
+        final normalized = ((level + 2.0) / 12.0).clamp(0.0, 1.0);
+        if ((normalized - _soundLevel).abs() > 0.04) {
+          setState(() => _soundLevel = normalized);
+        }
+      },
       onResult: (result) {
+        if (!mounted) return;
         final words = result.recognizedWords.trim();
         if (words.isNotEmpty) {
           setState(() {
-            if (_pendingPhrase.isEmpty || words.length >= _pendingPhrase.length || !words.contains(_pendingPhrase)) {
+            _liveErrorMessage = null;
+            if (result.finalResult) {
+              _pendingPhrase = words;
+            } else if (_pendingPhrase.isEmpty ||
+                words.length >= _pendingPhrase.length ||
+                !_pendingPhrase.startsWith(words)) {
               _pendingPhrase = words;
             }
           });
         }
 
-        // Se la frase è finalizzata dal motore vocale, memorizzala subito
-        if (result.finalResult && words.isNotEmpty) {
+        if (result.finalResult) {
           _commitPendingPhrase();
+          if (_isStopping && _stopCompleter != null && !_stopCompleter!.isCompleted) {
+            _stopCompleter!.complete();
+          }
         }
       },
     );
@@ -409,20 +617,20 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
     final today = DateTime(now.year, now.month, now.day);
     final diff = today.difference(date).inDays;
 
-    final months = [
+    const months = [
       '', 'Gennaio', 'Febbraio', 'Marzo', 'Aprile', 'Maggio', 'Giugno',
       'Luglio', 'Agosto', 'Settembre', 'Ottobre', 'Novembre', 'Dicembre'
     ];
-    final weekdays = [
+    const weekdays = [
       '', 'Lunedì', 'Martedì', 'Mercoledì', 'Giovedì', 'Venerdì', 'Sabato', 'Domenica'
     ];
 
     if (diff == 0) {
-      return "Oggi, ${day} ${months[month]}";
+      return "Oggi, $day ${months[month]}";
     } else if (diff == 1) {
-      return "Ieri, ${day} ${months[month]}";
+      return "Ieri, $day ${months[month]}";
     } else {
-      return "${weekdays[date.weekday]} ${day} ${months[month]} ${year}";
+      return "${weekdays[date.weekday]} $day ${months[month]} $year";
     }
   }
 
@@ -434,17 +642,54 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
     return total;
   }
 
-  String _formatBytes(int bytes) {
-    if (bytes < 1024) return '$bytes B';
-    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-    return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
-  }
-
   @override
   Widget build(BuildContext context) {
+    final isBusy = _isStarting || _isStopping;
+
     return Scaffold(
       appBar: AppBar(
         title: const Text('Appunti a Voce'),
+        actions: [
+          if (!_isSessionActive && !_isStarting)
+            IconButton(
+              icon: Icon(
+                _isBluetoothConnected
+                    ? (_useBluetoothMic ? Icons.bluetooth_audio_rounded : Icons.phone_android_rounded)
+                    : Icons.bluetooth_disabled_rounded,
+                color: _isBluetoothConnected
+                    ? (_useBluetoothMic ? const Color(0xFF0284C7) : Colors.grey.shade700)
+                    : Colors.grey.shade400,
+              ),
+              tooltip: _isBluetoothConnected
+                  ? (_useBluetoothMic
+                      ? 'Microfono Bluetooth attivo (tocca per usare telefono)'
+                      : 'Microfono telefono forzato (tocca per usare Bluetooth)')
+                  : 'Nessun auricolare Bluetooth rilevato',
+              onPressed: () {
+                _refreshBluetoothStatus();
+                if (_isBluetoothConnected) {
+                  setState(() => _useBluetoothMic = !_useBluetoothMic);
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        _useBluetoothMic
+                            ? 'Microfono Bluetooth riattivato per la prossima registrazione.'
+                            : 'Microfono del telefono selezionato (consigliato in ambienti rumorosi).',
+                      ),
+                      duration: const Duration(seconds: 2),
+                    ),
+                  );
+                } else {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('Nessun auricolare Bluetooth connesso al momento.'),
+                      duration: Duration(seconds: 2),
+                    ),
+                  );
+                }
+              },
+            ),
+        ],
       ),
       body: SafeArea(
         child: _isLoading
@@ -554,7 +799,7 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
                                           ),
                                         ),
                                         Text(
-                                          ' • ${_formatBytes(totalSize)}',
+                                          ' • ${formatFileBytes(totalSize)}',
                                           style: TextStyle(fontSize: 13, color: Colors.grey.shade600),
                                         ),
                                       ],
@@ -587,39 +832,113 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              // Indicatore microfono attivo prima o durante la registrazione
+              if (_isBluetoothConnected && !_isSessionActive && !_isStarting)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: InkWell(
+                    onTap: () => setState(() => _useBluetoothMic = !_useBluetoothMic),
+                    borderRadius: BorderRadius.circular(20),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: _useBluetoothMic ? const Color(0xFFE0F2FE) : const Color(0xFFF1F5F9),
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(
+                          color: _useBluetoothMic ? const Color(0xFF38BDF8) : const Color(0xFFCBD5E1),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _useBluetoothMic ? Icons.headset_mic_rounded : Icons.smartphone_rounded,
+                            size: 16,
+                            color: _useBluetoothMic ? const Color(0xFF0284C7) : const Color(0xFF475569),
+                          ),
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: Text(
+                              _useBluetoothMic
+                                  ? 'Mic Bluetooth: ${_bluetoothDeviceName.isNotEmpty ? _bluetoothDeviceName : "Connesso"} (tocca per cambiare)'
+                                  : 'Mic Telefono forzato (tocca per usare Bluetooth)',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: _useBluetoothMic ? const Color(0xFF0369A1) : const Color(0xFF334155),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+
               if (_isSessionActive) ...[
                 Container(
                   width: double.infinity,
                   padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                  margin: const EdgeInsets.only(bottom: 12),
+                  margin: const EdgeInsets.only(bottom: 10),
                   decoration: BoxDecoration(
                     color: const Color(0xFFF1F5F9),
                     borderRadius: BorderRadius.circular(12),
                     border: Border.all(color: const Color(0xFFCBD5E1)),
                   ),
-                  child: Row(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Icon(
-                        _isSpeechListening ? Icons.mic : Icons.mic_none,
-                        size: 20,
-                        color: _isSpeechListening ? const Color(0xFF00796B) : Colors.grey,
+                      Row(
+                        children: [
+                          Icon(
+                            _isBluetoothAudioActive
+                                ? Icons.headset_mic_rounded
+                                : (_isSpeechListening ? Icons.mic : Icons.mic_none),
+                            size: 19,
+                            color: _isBluetoothAudioActive
+                                ? const Color(0xFF0284C7)
+                                : (_isSpeechListening ? const Color(0xFF00796B) : Colors.grey),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              _isStopping
+                                  ? 'Completamento trascrizione finale...'
+                                  : (_liveErrorMessage != null
+                                      ? _liveErrorMessage!
+                                      : (_pendingPhrase.isNotEmpty
+                                          ? _pendingPhrase
+                                          : (_finalizedPhrases.isNotEmpty
+                                              ? _finalizedPhrases.last
+                                              : (_isBluetoothAudioActive
+                                                  ? 'Mic Bluetooth attivo... parla pure.'
+                                                  : 'In ascolto... parla pure.')))),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontStyle: _pendingPhrase.isEmpty && _finalizedPhrases.isEmpty
+                                    ? FontStyle.italic
+                                    : FontStyle.normal,
+                                color: _liveErrorMessage != null
+                                    ? const Color(0xFFB45309)
+                                    : const Color(0xFF1E293B),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          _isStopping
-                              ? 'Completamento trascrizione finale...'
-                              : (_pendingPhrase.isNotEmpty
-                                  ? _pendingPhrase
-                                  : (_finalizedPhrases.isNotEmpty
-                                      ? _finalizedPhrases.last
-                                      : 'In ascolto... parla pure.')),
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontStyle: _pendingPhrase.isEmpty && _finalizedPhrases.isEmpty ? FontStyle.italic : FontStyle.normal,
-                            color: const Color(0xFF1E293B),
+                      const SizedBox(height: 8),
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(4),
+                        child: LinearProgressIndicator(
+                          value: _isStopping ? 0.0 : _soundLevel,
+                          minHeight: 4,
+                          backgroundColor: const Color(0xFFE2E8F0),
+                          valueColor: AlwaysStoppedAnimation<Color>(
+                            _isBluetoothAudioActive ? const Color(0xFF0284C7) : const Color(0xFF00796B),
                           ),
                         ),
                       ),
@@ -648,7 +967,7 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
                       Text(
                         _isStopping
                             ? 'ELABORAZIONE FINALE IN CORSO...'
-                            : 'REGISTRAZIONE ATTIVA • ${_formatDuration(_sessionSeconds)} ($_currentWordCount parole)',
+                            : '${_isBluetoothAudioActive ? "BT • " : ""}${_formatDuration(_sessionSeconds)} ($_currentWordCount parole)',
                         style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.bold,
@@ -664,7 +983,7 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
                 width: double.infinity,
                 height: 54,
                 child: ElevatedButton.icon(
-                  onPressed: _isStopping ? null : _toggleSession,
+                  onPressed: isBusy ? null : _toggleSession,
                   style: ElevatedButton.styleFrom(
                     backgroundColor: _isSessionActive ? const Color(0xFFC62828) : const Color(0xFF00796B),
                     foregroundColor: Colors.white,
@@ -673,7 +992,7 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
                     elevation: 0,
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
                   ),
-                  icon: _isStopping
+                  icon: isBusy
                       ? const SizedBox(
                           width: 20,
                           height: 20,
@@ -681,9 +1000,11 @@ class _DaysHomeScreenState extends State<DaysHomeScreen> with SingleTickerProvid
                         )
                       : Icon(_isSessionActive ? Icons.stop_rounded : Icons.mic_rounded, size: 24),
                   label: Text(
-                    _isStopping
-                        ? 'Salvataggio in corso...'
-                        : (_isSessionActive ? 'Arresta e Salva in Oggi' : 'Avvia Nuova Registrazione'),
+                    _isStarting
+                        ? 'Preparazione microfono...'
+                        : (_isStopping
+                            ? 'Salvataggio in corso...'
+                            : (_isSessionActive ? 'Arresta e Salva in Oggi' : 'Avvia Nuova Registrazione')),
                     style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
                   ),
                 ),
@@ -733,10 +1054,8 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
     for (final file in _files) {
       if (await file.exists()) {
         try {
-          String text = await file.readAsString();
-          text = text.replaceAll(RegExp(r'--- (NOTA VOCALE|APPUNTI VOCALI|INIZIO REGISTRAZIONE).*?---\n*', caseSensitive: false), '');
-          text = text.replaceAll(RegExp(r'--- (FINE NOTA|FINE REGISTRAZIONE).*?---\n*', caseSensitive: false), '');
-          _fileContents[file.path] = text.trim();
+          final text = await file.readAsString();
+          _fileContents[file.path] = stripNoteWrapper(text);
         } catch (_) {
           _fileContents[file.path] = "Impossibile leggere il file.";
         }
@@ -770,25 +1089,73 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
     });
   }
 
+  // Modifica manuale di un appunto (utile per correggere rapidamente singole parole)
+  Future<void> _editSingleFile(File file) async {
+    final currentContent = _fileContents[file.path] ?? "";
+    final timeMatch = RegExp(r'^(\[\d{2}:\d{2}:\d{2}\])\s*(.*)$', dotAll: true).firstMatch(currentContent);
+    final timePrefix = timeMatch?.group(1) ?? "[${formatNoteTime(extractNoteDateTime(file))}]";
+    final initialBody = timeMatch != null ? timeMatch.group(2)!.trim() : currentContent;
+
+    final controller = TextEditingController(text: initialBody);
+
+    final updatedBody = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Modifica Appunto'),
+        content: TextField(
+          controller: controller,
+          maxLines: 8,
+          minLines: 4,
+          autofocus: true,
+          decoration: const InputDecoration(
+            border: OutlineInputBorder(),
+            hintText: 'Scrivi o correggi il testo...',
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Annulla')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: const Color(0xFF00796B)),
+            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+            child: const Text('Salva'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+
+    if (updatedBody != null && updatedBody.isNotEmpty) {
+      final dateStr = extractNoteDateTime(file).toString().split('.')[0];
+      final newEntry = "$timePrefix $updatedBody";
+      await file.writeAsString(
+        "--- NOTA VOCALE: $dateStr ---\n\n$newEntry\n\n--- FINE NOTA ---\n",
+        flush: true,
+      );
+      if (mounted) {
+        setState(() {
+          _fileContents[file.path] = newEntry;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Testo aggiornato e salvato!')),
+        );
+      }
+    }
+  }
+
   // --- ESPORTAZIONE FILE UNIFICATO CRONOLOGICO (.TXT) ---
   Future<File> _generateUnifiedTxtFile(List<File> targetFiles) async {
-    // 1. Ordina cronologicamente le registrazioni dal primo del mattino all'ultimo della sera
     final sorted = List<File>.from(targetFiles)
-      ..sort((a, b) => a.lastModifiedSync().compareTo(b.lastModifiedSync()));
+      ..sort((a, b) => extractNoteDateTime(a).compareTo(extractNoteDateTime(b)));
 
     final List<String> entries = [];
 
     for (final file in sorted) {
       if (await file.exists()) {
-        String raw = await file.readAsString();
-        // Pulisce qualsiasi tag tecnico o riga vuota
-        String clean = raw
-            .replaceAll(RegExp(r'--- (NOTA VOCALE|APPUNTI VOCALI|INIZIO REGISTRAZIONE).*?---\n*', caseSensitive: false), '')
-            .replaceAll(RegExp(r'--- (FINE NOTA|FINE REGISTRAZIONE).*?---\n*', caseSensitive: false), '')
-            .trim();
+        final raw = await file.readAsString();
+        final clean = stripNoteWrapper(raw);
 
         if (clean.isNotEmpty) {
-          final timeStr = _formatTime(file.lastModifiedSync());
+          final timeStr = formatNoteTime(extractNoteDateTime(file));
           if (!clean.startsWith('[')) {
             entries.add('[$timeStr] $clean');
           } else {
@@ -806,7 +1173,6 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
     return unifiedFile;
   }
 
-  // Mostra menu di invio per i file selezionati o per l'intera giornata
   void _showExportOptionsModal(List<File> targetFiles, String label) {
     showModalBottomSheet(
       context: context,
@@ -840,7 +1206,6 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
               ),
               const SizedBox(height: 18),
 
-              // 1. FILE UNIFICATO .TXT (Opzione predefinita e richiesta)
               _buildExportTile(
                 icon: Icons.text_snippet_outlined,
                 iconColor: const Color(0xFF00796B),
@@ -859,7 +1224,6 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
 
               const SizedBox(height: 10),
 
-              // 2. FILE PDF UNIFICATO
               _buildExportTile(
                 icon: Icons.picture_as_pdf_outlined,
                 iconColor: Colors.red.shade700,
@@ -873,7 +1237,6 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
 
               const SizedBox(height: 10),
 
-              // 3. FILE SINGOLI SEPARATI
               _buildExportTile(
                 icon: Icons.folder_copy_outlined,
                 iconColor: Colors.blue.shade700,
@@ -937,25 +1300,26 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
     );
   }
 
-  // Genera ed esporta PDF unificato cronologico
+  // Genera ed esporta PDF unificato cronologico (con sanitizzazione font Helvetica)
   Future<void> _exportUnifiedPdf(List<File> targetFiles) async {
     final sorted = List<File>.from(targetFiles)
-      ..sort((a, b) => a.lastModifiedSync().compareTo(b.lastModifiedSync()));
+      ..sort((a, b) => extractNoteDateTime(a).compareTo(extractNoteDateTime(b)));
 
     final pdf = pw.Document();
     final List<pw.Widget> widgets = [];
 
     widgets.add(pw.Header(
       level: 0,
-      child: pw.Text("Riepilogo Appunti - ${widget.dayTitle}", style: pw.TextStyle(fontSize: 20, fontWeight: pw.FontWeight.bold)),
+      child: pw.Text(sanitizeForPdf("Riepilogo Appunti - ${widget.dayTitle}"), style: pw.TextStyle(fontSize: 20, fontWeight: pw.FontWeight.bold)),
     ));
     widgets.add(pw.Text("Totale appunti: ${sorted.length}", style: const pw.TextStyle(fontSize: 10, color: PdfColors.grey700)));
     widgets.add(pw.Divider());
     widgets.add(pw.SizedBox(height: 8));
 
     for (final f in sorted) {
-      final timeStr = _formatTime(f.lastModifiedSync());
-      final text = _fileContents[f.path] ?? await f.readAsString();
+      final timeStr = formatNoteTime(extractNoteDateTime(f));
+      final rawText = _fileContents[f.path] ?? stripNoteWrapper(await f.readAsString());
+      final text = sanitizeForPdf(rawText);
       widgets.add(
         pw.Container(
           margin: const pw.EdgeInsets.only(bottom: 12),
@@ -986,7 +1350,6 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
     Share.shareXFiles([XFile(pdfFile.path)], subject: 'Appunti PDF ${widget.dayTitle}');
   }
 
-  // Eliminazione note selezionate
   Future<void> _deleteSelectedFiles() async {
     final count = _selectedFiles.length;
     final confirm = await showDialog<bool>(
@@ -1023,7 +1386,6 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
     }
   }
 
-  // Invio rapido WhatsApp singola nota
   void _sendSingleWhatsApp(File file) {
     Share.shareXFiles(
       [XFile(file.path)],
@@ -1031,9 +1393,8 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
     );
   }
 
-  // Invio rapido Email singola nota
   void _sendSingleEmail(File file) {
-    final timeStr = _formatTime(file.lastModifiedSync());
+    final timeStr = formatNoteTime(extractNoteDateTime(file));
     Share.shareXFiles(
       [XFile(file.path)],
       subject: 'Appunto Vocale ore $timeStr - ${widget.dayTitle}',
@@ -1041,7 +1402,6 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
     );
   }
 
-  // Elimina singolo file
   Future<void> _deleteSingleFile(File file) async {
     final confirm = await showDialog<bool>(
       context: context,
@@ -1073,16 +1433,6 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
         );
       }
     }
-  }
-
-  String _formatTime(DateTime date) {
-    return "${date.hour.toString().padLeft(2, '0')}:${date.minute.toString().padLeft(2, '0')}:${date.second.toString().padLeft(2, '0')}";
-  }
-
-  String _formatBytes(int bytes) {
-    if (bytes < 1024) return '$bytes B';
-    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-    return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
   }
 
   @override
@@ -1141,9 +1491,9 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
                     itemBuilder: (context, index) {
                       final file = _files[index];
                       final isSelected = _selectedFiles.contains(file);
-                      final modified = file.lastModifiedSync();
-                      final timeStr = _formatTime(modified);
-                      final sizeStr = _formatBytes(file.existsSync() ? file.lengthSync() : 0);
+                      final noteTime = extractNoteDateTime(file);
+                      final timeStr = formatNoteTime(noteTime);
+                      final sizeStr = formatFileBytes(file.existsSync() ? file.lengthSync() : 0);
                       final content = _fileContents[file.path] ?? "";
                       final isExpanded = _expandedFiles.contains(file.path);
                       final isLong = content.length > 220;
@@ -1167,7 +1517,6 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            // 1. INTESTAZIONE CARD
                             Padding(
                               padding: const EdgeInsets.fromLTRB(8, 8, 8, 4),
                               child: Row(
@@ -1211,6 +1560,7 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
                                     icon: const Icon(Icons.more_vert, size: 20, color: Colors.grey),
                                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
                                     onSelected: (val) {
+                                      if (val == 'edit') _editSingleFile(file);
                                       if (val == 'copy') {
                                         Clipboard.setData(ClipboardData(text: content));
                                         ScaffoldMessenger.of(context).showSnackBar(
@@ -1220,6 +1570,16 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
                                       if (val == 'delete') _deleteSingleFile(file);
                                     },
                                     itemBuilder: (ctx) => [
+                                      const PopupMenuItem(
+                                        value: 'edit',
+                                        child: Row(
+                                          children: [
+                                            Icon(Icons.edit_outlined, size: 18, color: Color(0xFF00796B)),
+                                            SizedBox(width: 10),
+                                            Text('Modifica testo'),
+                                          ],
+                                        ),
+                                      ),
                                       const PopupMenuItem(
                                         value: 'copy',
                                         child: Row(
@@ -1246,7 +1606,6 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
                               ),
                             ),
 
-                            // 2. ANTEPRIMA TESTO TRASCRITTO
                             Padding(
                               padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
                               child: Container(
@@ -1302,7 +1661,6 @@ class _DayDetailScreenState extends State<DayDetailScreen> {
                   ),
       ),
 
-      // 3. BARRA IN BASSO: ESPORTAZIONE UNIFICATA O ELIMINAZIONE
       bottomNavigationBar: _files.isEmpty
           ? null
           : SafeArea(
