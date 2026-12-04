@@ -61,7 +61,14 @@ jobs:
         run: flutter pub get
 
       - name: 🔨 Compila APK Release
-        run: flutter build apk --release
+        run: |
+          set -o pipefail
+          flutter build apk --release 2>&1 | tee build_output.log || {
+            grep -iE "error:|exception|failure:|e: " build_output.log | head -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          }
 
       - name: 🚀 Carica APK generato come Artifact
         uses: actions/upload-artifact@v4
